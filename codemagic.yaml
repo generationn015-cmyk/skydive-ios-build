@@ -10,6 +10,7 @@ workflows:
         script: |
           set -euo pipefail
           git rev-parse HEAD
+          git cat-file -e fcd173b8d65d3e281d24c0a50fb3993ad9a89336^{commit} || git fetch --no-tags origin fcd173b8d65d3e281d24c0a50fb3993ad9a89336
           git diff --exit-code fcd173b8d65d3e281d24c0a50fb3993ad9a89336 HEAD -- . ':!codemagic.yaml'
           for pkg in xcodegen ripgrep; do
             brew list --versions "$pkg" >/dev/null 2>&1 || brew install "$pkg"
@@ -28,4 +29,4 @@ workflows:
           shasum -a 256 .build/cell-use-demo-unsigned.ipa > .build/SHA256SUMS
     artifacts:
       - .build/cell-use-demo-unsigned.ipa
-      - .build/SHA256SUMS\n
+      - .build/SHA256SUMS
