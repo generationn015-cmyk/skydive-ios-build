@@ -27,6 +27,7 @@ workflows:
           bash Scripts/test-external-transport.sh
           SKYDIVE_TRANSPORT=external bash Scripts/build-macos.sh
           swift test --package-path .build/devicehub/Packages/DeviceHubKit --filter BonjourRecovery
+          RUSTUP_TOOLCHAIN=1.95.0 CARGO_TARGET_DIR="$PWD/.build/glide-pairing/Rust/.build/cargo" cargo test --manifest-path .build/glide-pairing/Rust/Cargo.toml --package device-hub-ffi --locked --lib local_port_lease_tests
           test -f .build/cell-use-demo-unsigned.ipa
           python3 -c "import zipfile; z=zipfile.ZipFile('.build/cell-use-demo-unsigned.ipa'); assert not any('GlideTunnel.appex' in n for n in z.namelist()); assert any('SkydiveActivity.appex' in n for n in z.namelist())"
           shasum -a 256 .build/cell-use-demo-unsigned.ipa > .build/SHA256SUMS

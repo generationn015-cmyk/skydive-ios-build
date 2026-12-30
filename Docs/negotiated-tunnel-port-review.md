@@ -28,3 +28,9 @@ repeat application verified, bootstrap 4/4, fixed-profile static contract
 passed. Mac/Xcode full iOS compile and original tests still required; then
 physical iPhone must complete authenticated TLS-PSK/RSD/screenshot/HID. No
 additional device action, build, push, credentials or purchase performed.
+
+CI also gates the native lease unit test on the actual disposable patched
+Glide build copy (not the original dependency checkout, whose lock has not
+been transformed): cargo test --manifest-path .build/glide-pairing/Rust/Cargo.toml
+--package device-hub-ffi --locked --lib local_port_lease_tests. Pinned upstream
+Scripts/test-rust.sh already runs the same package's host-side Rust tests.
