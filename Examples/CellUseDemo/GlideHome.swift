@@ -122,7 +122,9 @@ struct GlideHome: View {
                 switch error as? GlideReconnectError {
                 case .pairing, .choose: setup = true
                 case .tunnel:
-                    #if SKYDIVE_EXTERNAL_TUNNEL
+                    #if SKYDIVE_WIREGUARD_RELAY
+                    problem = "Enable your Skydive-Local profile in WireGuard, then try again. Phone setup can export the profile if needed."
+                    #elseif SKYDIVE_EXTERNAL_TUNNEL
                     problem = "Enable LocalDevVPN with Device IP 10.7.0.1/32 and Tunnel IP 10.7.1.1/32, then try again."
                     #else
                     problem = "Skydive couldn’t start its local VPN. Check for another active VPN and try again."

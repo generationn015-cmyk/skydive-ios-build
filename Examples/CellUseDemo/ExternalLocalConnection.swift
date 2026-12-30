@@ -9,6 +9,9 @@ import PhoneProbeCore
     enum Status: Equatable { case disconnected, connected }
     enum Failure: Error { case externalRouteUnavailable }
     private let check: (ConnectionRoute) -> VPNRouteStatus
+    #if SKYDIVE_WIREGUARD_RELAY
+    private let relay = LocalWireGuardRelay()
+    #endif
 
     init(check: @escaping (ConnectionRoute) -> VPNRouteStatus = VPNRouteCheck.status) {
         self.check = check
@@ -23,10 +26,18 @@ import PhoneProbeCore
     func connect(displayName: String) async throws {
         try Task.checkCancellation()
         guard status == .connected else { throw Failure.externalRouteUnavailable }
+        #if SKYDIVE_WIREGUARD_RELAY
+        try relay.startIfConfigured()
+        if Task.isCancelled { relay.stop() }
+        #endif
         try Task.checkCancellation()
     }
 
     // The caller stops its own session separately. Never change another app's VPN.
-    func disconnect() {}
+    func disconnect() {
+        #if SKYDIVE_WIREGUARD_RELAY
+        relay.stop()
+        #endif
+    }
 }
 #endif

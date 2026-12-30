@@ -761,6 +761,9 @@ final class ProbeModel {
         clearPairingNotification()
         evidence.finish(generation: generation, cancelled: true)
         await closeSession(generation: generation)
+        #if SKYDIVE_WIREGUARD_RELAY
+        localConnection.disconnect()
+        #endif
         message = "Stopped. Saved evidence describes only the stages actually observed."
     }
 
@@ -942,6 +945,9 @@ final class ProbeModel {
                 self.framesTask?.cancel()
                 self.endBackgroundLease()
                 await self.closeSession(generation: generation)
+                #if SKYDIVE_WIREGUARD_RELAY
+                self.localConnection.disconnect()
+                #endif
                 self.message = "iOS ended the background allowance. Persistent execution has not been established."
             }
         }

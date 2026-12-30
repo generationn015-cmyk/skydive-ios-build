@@ -17,6 +17,11 @@ struct PhoneSetup: View {
     @State private var openSettings = false
     @State private var retryPair = false
     @State private var tools = false
+    #if SKYDIVE_WIREGUARD_RELAY
+    @State private var exportWireGuard = false
+    @State private var wireGuardDocument: LocalWireGuardDocument?
+    @State private var wireGuardMessage = ""
+    #endif
 
     enum Stage {
         case welcome, starting, pair, pairing, choose, finding, ready, failed
@@ -119,6 +124,15 @@ struct PhoneSetup: View {
             }
         }
         .interactiveDismissDisabled(busy)
+        #if SKYDIVE_WIREGUARD_RELAY
+        .fileExporter(isPresented:$exportWireGuard,document:wireGuardDocument,contentType:LocalWireGuardDocument.profileType,defaultFilename:"Skydive-Local") { result in
+            wireGuardDocument=nil
+            switch result {
+            case .success: wireGuardMessage="Save in On My iPhone only. Import this private config in WireGuard, enable it, then return to Skydive. Delete the exported file after import. Never share it."
+            case .failure: wireGuardMessage="Configuration was not saved. Try again."
+            }
+        }
+        #endif
         .onAppear {
             if model.phoneReady { stage = .ready }
             else if model.localConnection.status == .connected && model.initialized && !model.hasSession {
@@ -146,7 +160,10 @@ struct PhoneSetup: View {
         case .welcome, .starting:
             VStack(spacing:18) {
                 item("network","Local network","Tap Allow so Skydive can find this iPhone.")
-                #if SKYDIVE_EXTERNAL_TUNNEL
+                #if SKYDIVE_WIREGUARD_RELAY
+                item("shield","WireGuard","Install the official free WireGuard app, export this private one-address profile, import it there and connect. Return here to continue. No DNS or internet-wide route is configured.")
+                wireGuardExportButton
+                #elseif SKYDIVE_EXTERNAL_TUNNEL
                 item("shield","LocalDevVPN","Install and enable LocalDevVPN separately. Set Device IP to 10.7.0.1/32 and Tunnel IP to 10.7.1.1/32, then return here. Skydive does not configure or stop your VPN.")
                 #else
                 item("shield","VPN configuration","Tap Allow to connect Skydive to this phone. This can replace another active VPN. Your regular internet traffic stays outside Skydive.")
@@ -170,6 +187,9 @@ struct PhoneSetup: View {
                     work = Task {
                         await model.stop()
                         guard !Task.isCancelled else { return }
+                        #if SKYDIVE_WIREGUARD_RELAY
+                        do { try await model.localConnection.connect(displayName:"Skydive") } catch { fail("Connect WireGuard before pairing again.");return }
+                        #endif
                         pair()
                     }
                 }.buttonStyle(.bordered)
@@ -203,12 +223,28 @@ struct PhoneSetup: View {
         case .pair: primary("Start pairing") { pair() }
         case .ready: primary("Done") { dismiss() }
         case .failed:
+            #if SKYDIVE_WIREGUARD_RELAY
+            wireGuardExportButton
+            #endif
             if openSettings { Button("Open Skydive settings") { UIApplication.shared.open(URL(string:UIApplication.openSettingsURLString)!) } }
             primary(retryPair ? "Pair again" : "Try again") { begin(forcePair:retryPair) }
         default: EmptyView()
         }
     }
 
+    #if SKYDIVE_WIREGUARD_RELAY
+    @ViewBuilder private var wireGuardExportButton: some View {
+        Button("Export private WireGuard profile") {
+            do {
+                wireGuardDocument=LocalWireGuardDocument(data:try LocalWireGuardProfileStore.loadOrCreate().configuration())
+                exportWireGuard=true
+            } catch {wireGuardMessage="Could not prepare the private profile. No connection was changed."}
+        }.buttonStyle(.borderedProminent)
+        if !wireGuardMessage.isEmpty {
+            Text(wireGuardMessage).font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+    #endif
     private func primary(_ text:String, action:@escaping ()->Void) -> some View {
         Button(action:action) {
             Text(text).font(.headline).frame(maxWidth:.infinity,minHeight:56)
@@ -234,7 +270,9 @@ struct PhoneSetup: View {
             do { try await model.localConnection.connect(displayName:"Skydive") }
             catch {
                 if !Task.isCancelled {
-                    #if SKYDIVE_EXTERNAL_TUNNEL
+                    #if SKYDIVE_WIREGUARD_RELAY
+                    fail("Import and enable Skydive-Local in WireGuard, then return and try again. If another local peer uses the port, stop that peer first.",settings:true)
+                    #elseif SKYDIVE_EXTERNAL_TUNNEL
                     fail("Enable LocalDevVPN using Device IP 10.7.0.1/32 and Tunnel IP 10.7.1.1/32, allow Local Network, then return and try again.", settings:true)
                     #else
                     fail("Allow Skydive to add a VPN configuration. If another VPN is active, pause it first.")

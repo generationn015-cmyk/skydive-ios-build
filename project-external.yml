@@ -80,6 +80,8 @@ targets:
         buildPhase: resources
       - path: NOTICE
         buildPhase: resources
+      - path: Licenses/BoringTun-BSD-3-Clause.txt
+        buildPhase: resources
       - path: Licenses/DeviceHub-MIT.txt
         buildPhase: resources
       - path: .build/devicehub/Licenses
@@ -92,6 +94,8 @@ targets:
       - target: DeviceHubLive
         embed: false
       - framework: .build/devicehub/Rust/Artifacts/DeviceHubFFI.xcframework
+        embed: false
+      - framework: .build/skydive-wireguard/SkydiveWireGuard.xcframework
         embed: false
       - package: CellUseNative
         product: PhoneProbeCore
@@ -115,7 +119,7 @@ targets:
         product: DeviceHubTransport
     settings:
       base:
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SKYDIVE_EXTERNAL_TUNNEL"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SKYDIVE_EXTERNAL_TUNNEL SKYDIVE_WIREGUARD_RELAY"
         SWIFT_OBJC_BRIDGING_HEADER: Examples/CellUseDemo/SkydiveBridge.h
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_FILE: Config/Info.plist

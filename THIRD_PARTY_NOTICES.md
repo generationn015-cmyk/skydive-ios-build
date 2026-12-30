@@ -43,3 +43,5 @@ The Skydive icon, mark, and visual references are from Skydive bundled with
 the ChatGPT macOS app. The app and README use those assets for this personal
 build. The repository's code license does not grant rights to third-party
 artwork or trademarks.
+
+External WireGuard relay candidate: independently implemented packet policy and loopback-only UDP lifecycle, using Cloudflare BoringTun 0.7.1 (BSD-3-Clause), exact source 051c9d47dc9c5cb36e461b7d36dcd673820dc98b. See Licenses/BoringTun-BSD-3-Clause.txt and Runtime/WireGuardLocal/Cargo.lock. No SideStore/EMProxy or PlayProxy AGPL code included. Preserve all dependency notices at release.

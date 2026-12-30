@@ -19,7 +19,7 @@ rustup target add --toolchain "$RUSTUP_TOOLCHAIN" aarch64-apple-ios aarch64-appl
 bash Scripts/build-glide-pairing.sh
 case "${SKYDIVE_TRANSPORT:-embedded}" in
   embedded) spec=project.yml ;;
-  external) spec=project-external.yml ;;
+  external) bash Scripts/build-wireguard-local.sh; spec=project-external.yml ;;
   *) echo 'Unknown SKYDIVE_TRANSPORT' >&2; exit 1 ;;
 esac
 xcodegen generate --spec "$spec"
