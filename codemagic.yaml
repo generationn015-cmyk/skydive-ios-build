@@ -11,7 +11,7 @@ workflows:
           set -euo pipefail
           git rev-parse HEAD
           git cat-file -e fcd173b8d65d3e281d24c0a50fb3993ad9a89336^{commit} || git fetch --no-tags origin fcd173b8d65d3e281d24c0a50fb3993ad9a89336
-          git diff --exit-code fcd173b8d65d3e281d24c0a50fb3993ad9a89336 HEAD -- . ':!codemagic.yaml' ':!project-external.yml' ':!Docs/external-skydive-build.md' ':!Scripts/test-external-transport.sh' ':!Scripts/build-macos.sh' ':!Examples/CellUseDemo/ExternalLocalConnection.swift' ':!Examples/CellUseDemo/GlideHome.swift' ':!Examples/CellUseDemo/GlideReconnect.swift' ':!Examples/CellUseDemo/PhoneSetup.swift' ':!Examples/CellUseDemo/ProbeModel.swift' ':!Examples/CellUseDemo/LocalWireGuardProfile.swift' ':!Examples/CellUseDemo/LocalWireGuardRelay.swift' ':!Examples/CellUseDemo/LocalWireGuardDocument.swift' ':!Examples/CellUseDemo/SkydiveBridge.h' ':!Runtime/WireGuardLocal/**' ':!Scripts/build-wireguard-local.sh' ':!Scripts/test-wireguard-profile.py' ':!Tests/LocalWireGuardProfileTest.swift' ':!Docs/wireguard-local-review.md' ':!THIRD_PARTY_NOTICES.md' ':!Licenses/BoringTun-BSD-3-Clause.txt'
+          git diff --exit-code fcd173b8d65d3e281d24c0a50fb3993ad9a89336 HEAD -- . ':!codemagic.yaml' ':!project-external.yml' ':!Docs/external-skydive-build.md' ':!Scripts/test-external-transport.sh' ':!Scripts/build-macos.sh' ':!Examples/CellUseDemo/ExternalLocalConnection.swift' ':!Examples/CellUseDemo/GlideHome.swift' ':!Examples/CellUseDemo/GlideReconnect.swift' ':!Examples/CellUseDemo/PhoneSetup.swift' ':!Examples/CellUseDemo/ProbeModel.swift' ':!Examples/CellUseDemo/LocalWireGuardProfile.swift' ':!Examples/CellUseDemo/LocalWireGuardRelay.swift' ':!Examples/CellUseDemo/LocalWireGuardDocument.swift' ':!Examples/CellUseDemo/SkydiveBridge.h' ':!Runtime/WireGuardLocal/**' ':!Scripts/build-wireguard-local.sh' ':!Scripts/test-wireguard-profile.py' ':!Tests/LocalWireGuardProfileTest.swift' ':!Docs/wireguard-local-review.md' ':!THIRD_PARTY_NOTICES.md' ':!Licenses/BoringTun-BSD-3-Clause.txt' ':!Patches/devicehub-media-diagnostics.patch' ':!dependencies.json' ':!Docs/bonjour-recovery-review.md'
           for pkg in xcodegen ripgrep; do
             brew list --versions "$pkg" >/dev/null 2>&1 || brew install "$pkg"
           done
@@ -26,6 +26,7 @@ workflows:
           xcodebuild -version
           bash Scripts/test-external-transport.sh
           SKYDIVE_TRANSPORT=external bash Scripts/build-macos.sh
+          swift test --package-path .build/devicehub/Packages/DeviceHubKit --filter BonjourRecovery
           test -f .build/cell-use-demo-unsigned.ipa
           python3 -c "import zipfile; z=zipfile.ZipFile('.build/cell-use-demo-unsigned.ipa'); assert not any('GlideTunnel.appex' in n for n in z.namelist()); assert any('SkydiveActivity.appex' in n for n in z.namelist())"
           shasum -a 256 .build/cell-use-demo-unsigned.ipa > .build/SHA256SUMS

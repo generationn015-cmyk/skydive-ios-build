@@ -1025,3 +1025,231 @@
  
          var firstFailure = teardownFailure
          if let handle {
+diff --git a/Packages/DeviceHubKit/Sources/DeviceHubTransport/DeviceHubClientLive.swift b/Packages/DeviceHubKit/Sources/DeviceHubTransport/DeviceHubClientLive.swift
+index 4076f23..af32537 100644
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/DeviceHubClientLive.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/DeviceHubClientLive.swift
+@@ -5,6 +5,27 @@ import DeviceHubPersistence
+ import Foundation
+ import OSLog
+ 
++private let discoveryRetryLogger = Logger(
++    subsystem: Bundle.main.bundleIdentifier ?? "DeviceHub",
++    category: "bonjour-discovery"
++)
++
++/// Retry only explicit transient system browse errors. No fallback endpoint,
++/// permission bypass, malformed service or failed Pair Verify can enter here.
++func discoveryRetryInfo(_ error: any Error) -> (code: Int, phase: String, transient: Bool)? {
++    guard let error = error as? RemotePairingBonjourError else { return nil }
++    let code: Int
++    let phase: String
++    switch error {
++    case .browserStartFailed(let value): code = value; phase = "browse_start"
++    case .browserFailed(let value): code = value; phase = "browse_runtime"
++    default: return nil
++    }
++    // Foundation: activityInProgress / timeout. DNS-SD: transient,
++    // serviceNotRunning, timeout, defunctConnection. Unknown and denied fail closed.
++    return (code, phase, [-72003, -72007, -65562, -65563, -65568, -65569].contains(code))
++}
++
+ private let candidateVerificationLogger = Logger(
+     subsystem: Bundle.main.bundleIdentifier ?? "DeviceHub",
+     category: "remote-pairing-candidate"
+@@ -490,40 +511,49 @@ private actor DeviceHubTransportRuntime {
+     private func runAvailability(
+         continuation: AsyncStream<[DeviceSummary]>.Continuation
+     ) async {
+-        let source = await environment.bonjour.availability()
+-        do {
+-            for try await availability in source {
+-                try Task.checkCancellation()
+-                let records = try await environment.persistence
+-                    .pairingRecords()
+-                let reachability = Dictionary(
+-                    uniqueKeysWithValues: availability.map {
+-                        ($0.deviceID, $0.reachability)
+-                    }
+-                )
+-                continuation.yield(
+-                    records.filter {
+-                        configuration.remoteTargetPolicy.permits(
+-                            displayName: $0.displayName
+-                        )
++        // Three attempts maximum within this explicitly opened stream.
++        // Preserve the normal browser/authentication/paired-device path.
++        for attempt in 1...3 {
++            guard !Task.isCancelled else { break }
++            let source = await environment.bonjour.availability()
++            do {
++                for try await availability in source {
++                    try Task.checkCancellation()
++                    let records = try await environment.persistence.pairingRecords()
++                    let reachability = Dictionary(
++                        uniqueKeysWithValues: availability.map {
++                            ($0.deviceID, $0.reachability)
++                        }
++                    )
++                    continuation.yield(records.filter {
++                        configuration.remoteTargetPolicy.permits(displayName: $0.displayName)
+                     }.map {
+-                        $0.deviceSummary(
+-                            reachability: reachability[$0.deviceID]
+-                                ?? .unavailable
+-                        )
+-                    }
+-                )
++                        $0.deviceSummary(reachability: reachability[$0.deviceID] ?? .unavailable)
++                    })
++                }
++                break
++            } catch is CancellationError {
++                break
++            } catch {
++                guard !Task.isCancelled else { break }
++                let info = discoveryRetryInfo(error)
++                let retry = info?.transient == true && attempt < 3
++                if let info {
++                    // Numeric error, stage and attempt only; never TXT, tags, device
++                    // identifiers, addresses, pairing secrets or payload.
++                    discoveryRetryLogger.warning("stage=locating phase=\(info.phase, privacy: .public) code=\(info.code, privacy: .public) attempt=\(attempt, privacy: .public) retry=\(retry, privacy: .public)")
++                }
++                await environment.observe(mapAvailabilityFailure(error), .locating)
++                guard retry else { break }
++                // Invalidate stale reachability; a fresh authentication is required.
++                if let saved = try? await pairedDevices() { continuation.yield(saved) }
++                await environment.bonjour.stopAvailability()
++                do {
++                    try await Task.sleep(for: .milliseconds(attempt == 1 ? 300 : 900))
++                } catch { break }
+             }
+-            continuation.finish()
+-        } catch is CancellationError {
+-            continuation.finish()
+-        } catch {
+-            await environment.observe(
+-                mapAvailabilityFailure(error),
+-                .locating
+-            )
+-            continuation.finish()
+         }
++        continuation.finish()
+     }
+ }
+ 
+diff --git a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
+index dc9cbfd..2aab1a3 100644
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
+@@ -597,12 +597,14 @@ extension RemotePairingBonjourTransport {
+         browsingState = nil
+         await stopCandidateVerification()
+         ignoredBrowsingTerminations.insert(token)
++        // Finish only after the system browser is stopped so a retry cannot
++        // observe an old running instance.
++        await browser.stop()
+         if let error {
+             state.continuation.finish(throwing: error)
+         } else {
+             state.continuation.finish()
+         }
+-        await browser.stop()
+     }
+ }
+ 
+diff --git a/Packages/DeviceHubKit/Sources/DeviceHubTransport/TransportDiagnostics.swift b/Packages/DeviceHubKit/Sources/DeviceHubTransport/TransportDiagnostics.swift
+index 4634d37..0a51aea 100644
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/TransportDiagnostics.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/TransportDiagnostics.swift
+@@ -10,7 +10,7 @@ func mapAvailabilityFailure(_ error: any Error) -> DeviceHubError {
+          let .browserStartFailed(code),
+          let .publisherFailed(code),
+          let .publisherStartFailed(code):
+-        return code == -65570 ? .localNetworkDenied : .deviceOffline
++        return (code == -65570 || code == -65571) ? .localNetworkDenied : .deviceOffline
+     case .invalidPairableHostConfiguration,
+          .pairingRecordsUnavailable:
+         return .corruptPairingRecord
+diff --git a/Packages/DeviceHubKit/Tests/DeviceHubTransportTests/DeviceHubClientLiveTests.swift b/Packages/DeviceHubKit/Tests/DeviceHubTransportTests/DeviceHubClientLiveTests.swift
+index b4efbda..0e31fb6 100644
+--- a/Packages/DeviceHubKit/Tests/DeviceHubTransportTests/DeviceHubClientLiveTests.swift
++++ b/Packages/DeviceHubKit/Tests/DeviceHubTransportTests/DeviceHubClientLiveTests.swift
+@@ -601,3 +601,77 @@ extension NativeSessionClient {
+         )
+     }
+ }
++
++
++@Suite("Bounded Bonjour recovery policy")
++struct BonjourRecoveryPolicyTests {
++    @Test("Only recognized transient browse errors retry")
++    func retryPolicy() {
++        for code in [-72003, -72007, -65562, -65563, -65568, -65569] {
++            let start = discoveryRetryInfo(RemotePairingBonjourError.browserStartFailed(code: code))
++            #expect(start?.code == code)
++            #expect(start?.phase == "browse_start")
++            #expect(start?.transient == true)
++            let runtime = discoveryRetryInfo(RemotePairingBonjourError.browserFailed(code: code))
++            #expect(runtime?.phase == "browse_runtime")
++            #expect(runtime?.transient == true)
++        }
++        for code in [-65570, -65571, -65553, -72000, -72004, -72005, -65542, -65555] {
++            #expect(discoveryRetryInfo(RemotePairingBonjourError.browserFailed(code: code))?.transient == false)
++        }
++        #expect(mapAvailabilityFailure(RemotePairingBonjourError.browserFailed(code: -65570)) == .localNetworkDenied)
++        #expect(mapAvailabilityFailure(RemotePairingBonjourError.browserFailed(code: -65571)) == .localNetworkDenied)
++        #expect(discoveryRetryInfo(RemotePairingBonjourError.pairingRecordsUnavailable) == nil)
++        #expect(discoveryRetryInfo(CancellationError()) == nil)
++    }
++}
++
++private actor BonjourRetryFixture {
++    private var calls = 0
++    private let failures: [RemotePairingBonjourError]
++    init(_ failures: [RemotePairingBonjourError]) { self.failures = failures }
++    var count: Int { calls }
++    func source() -> AsyncThrowingStream<[RemotePairingAvailability], Error> {
++        let current = calls
++        calls += 1
++        return AsyncThrowingStream { continuation in
++            if current < failures.count { continuation.finish(throwing: failures[current]) }
++            else { continuation.yield([]); continuation.finish() }
++        }
++    }
++}
++
++@Suite("Bonjour recovery integration")
++struct BonjourRecoveryIntegrationTests {
++    @Test("Transient failures retry and never fabricate reachability")
++    func retryThenFinish() async throws {
++        let fixture = BonjourRetryFixture([.browserStartFailed(code: -72003), .browserFailed(code: -65569)])
++        let persistence = try PersistenceProbe(records: [fixtureRecord()], operations: OperationProbe())
++        var bonjour = BonjourClientProbe(availability: []).client
++        bonjour.availability = { await fixture.source() }
++        let client = try makeClient(persistence: persistence.client, bonjour: bonjour)
++        var values: [[DeviceSummary]] = []
++        for await snapshot in client.availability() { values.append(snapshot) }
++        #expect(await fixture.count == 3)
++        #expect(!values.isEmpty)
++        #expect(values.flatMap { $0 }.allSatisfy { $0.reachability == .unavailable })
++    }
++
++    @Test("Permission denial and exhaustion terminate without retry or false reachability")
++    func deniedAndExhausted() async throws {
++        for (failures, expected) in [
++            ([RemotePairingBonjourError.browserFailed(code: -65570)], 1),
++            (Array(repeating: RemotePairingBonjourError.browserFailed(code: -65563), count: 5), 3)
++        ] {
++            let fixture = BonjourRetryFixture(failures)
++            let persistence = try PersistenceProbe(records: [fixtureRecord()], operations: OperationProbe())
++            var bonjour = BonjourClientProbe(availability: []).client
++            bonjour.availability = { await fixture.source() }
++            let client = try makeClient(persistence: persistence.client, bonjour: bonjour)
++            for await snapshot in client.availability() {
++                #expect(snapshot.allSatisfy { $0.reachability == .unavailable })
++            }
++            #expect(await fixture.count == expected)
++        }
++    }
++}
