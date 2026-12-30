@@ -1,13 +1,45 @@
 // Independent, deliberately narrow relay using Cloudflare BoringTun (BSD-3-Clause).
 // Only the owner's same-device developer connection; never a general IP router.
 use boringtun::{noise::{Tunn,TunnResult}, x25519::{PublicKey,StaticSecret}};
-use std::{net::{Ipv4Addr,SocketAddr,UdpSocket},sync::{Arc,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
+use std::{net::{Ipv4Addr,SocketAddr,UdpSocket},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
 
 const DEVICE:[u8;4]=[10,7,0,1];
 const TUNNEL:[u8;4]=[10,7,1,1];
 const PORT:u16=49152;
 const UDP_PORT:u16=51821;
 const MTU:usize=1280;
+const NEGOTIATION_TIMEOUT:Duration=Duration::from_secs(30);
+const ACTIVE_IDLE_TIMEOUT:Duration=Duration::from_secs(300);
+struct Lease { port:u16, token:u64, client_port:Option<u16>, expires:Instant }
+struct PortGate { active:bool, lease:Option<Lease> }
+static PORT_GATE:Mutex<PortGate>=Mutex::new(PortGate{active:false,lease:None});
+impl PortGate {
+ fn expire(&mut self,now:Instant){if self.lease.as_ref().is_some_and(|l| now>=l.expires){self.lease=None;}}
+ fn authorize(&mut self,port:u16,token:u64,open:bool,now:Instant)->bool{
+  self.expire(now);
+  if !open {if self.lease.as_ref().is_some_and(|l| l.port==port && l.token==token){self.lease=None;return true;}return false}
+  if !self.active || token==0 || port<1024 || port==PORT || self.lease.is_some(){return false}
+  self.lease=Some(Lease{port,token,client_port:None,expires:now+NEGOTIATION_TIMEOUT});true
+ }
+ fn permits(&mut self,source:u16,dest:u16,flags:u8,now:Instant)->bool{
+  if source==PORT || dest==PORT{return true}
+  self.expire(now);
+  if !self.active{return false}
+  let Some(l)=self.lease.as_mut() else{return false};
+  if l.client_port.is_none() && dest==l.port && source!=l.port && source>=1024 && flags&0x12==0x02 {
+   l.client_port=Some(source);
+  }
+  let allowed=l.client_port.is_some_and(|client|(source==client && dest==l.port)||(source==l.port && dest==client));
+  if allowed {l.expires=now+ACTIVE_IDLE_TIMEOUT;}
+  allowed
+ }
+}
+/// Called by the app's authenticated DeviceHub native callback, never a network request.
+/// One exact negotiated TCP flow, no range or additional destination.
+#[unsafe(no_mangle)]
+pub extern "C" fn skydive_wg_tunnel_port_guard(port:u16,token:u64,open:bool)->bool {
+ PORT_GATE.lock().map(|mut gate|gate.authorize(port,token,open,Instant::now())).unwrap_or(false)
+}
 fn sum16(bytes:&[u8])->u16 {
  let mut n:u32=0;
  for chunk in bytes.chunks(2) {n+=u16::from_be_bytes([chunk[0],*chunk.get(1).unwrap_or(&0)]) as u32;}
@@ -22,13 +54,18 @@ fn tcp_checksum(packet:&[u8])->u16 {
 /// Accept only complete, unfragmented IPv4 TCP packets for the exact phone peer.
 /// Swapping the IPv4 addresses preserves both IP and TCP checksum sums.
 fn reflect(packet:&[u8])->Option<Vec<u8>> {
+ let mut gate=PORT_GATE.lock().ok()?;
+ reflect_with_gate(packet,&mut gate,Instant::now())
+}
+fn reflect_with_gate(packet:&[u8],gate:&mut PortGate,now:Instant)->Option<Vec<u8>> {
  if packet.len()<40 || packet.len()>MTU || packet[0]!=0x45 || packet[9]!=6 {return None}
  if u16::from_be_bytes([packet[2],packet[3]]) as usize!=packet.len() || u16::from_be_bytes([packet[6],packet[7]])&0xbfff!=0 {return None}
  if packet[12..16]!=TUNNEL || packet[16..20]!=DEVICE {return None}
  let source=u16::from_be_bytes([packet[20],packet[21]]);let target=u16::from_be_bytes([packet[22],packet[23]]);
- if source==0||target==0||(source!=PORT&&target!=PORT){return None}
+ if source==0||target==0{return None}
  let tcp_header=(packet[32]>>4) as usize*4;
  if tcp_header<20||20+tcp_header>packet.len()||sum16(&packet[..20])!=0xffff||tcp_checksum(packet)!=0xffff{return None}
+ if !gate.permits(source,target,packet[33],now){return None}
  let mut out=packet.to_vec();out[12..16].copy_from_slice(&DEVICE);out[16..20].copy_from_slice(&TUNNEL);Some(out)
 }
 struct Relay { stop:Arc<AtomicBool>, alive:Arc<AtomicBool>, worker:Option<JoinHandle<()>> }
@@ -53,6 +90,7 @@ fn run(socket:UdpSocket,mut wg:Tunn,stop:Arc<AtomicBool>,alive:Arc<AtomicBool>){
   }
   if let Some(addr)=peer{send_result(&socket,addr,wg.update_timers(&mut output));}
  }
+ if let Ok(mut g)=PORT_GATE.lock(){g.active=false;g.lease=None;}
  alive.store(false,Ordering::Release);
 }
 fn start(server_private:[u8;32], client_public:[u8;32], port:u16)->std::io::Result<Relay>{
@@ -60,7 +98,11 @@ fn start(server_private:[u8;32], client_public:[u8;32], port:u16)->std::io::Resu
  socket.set_read_timeout(Some(Duration::from_millis(100)))?;
  let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();let alive=Arc::new(AtomicBool::new(true));let running=alive.clone();
  let wg=Tunn::new(StaticSecret::from(server_private),PublicKey::from(client_public),None,None,1,None);
- let worker=thread::Builder::new().name("skydive-local-wg".into()).spawn(move||run(socket,wg,signal,running))?;
+ {let mut g=PORT_GATE.lock().map_err(|_|std::io::Error::other("relay gate unavailable"))?;
+  if g.active{return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse,"relay already active"))}g.active=true;g.lease=None;}
+ let worker=match thread::Builder::new().name("skydive-local-wg".into()).spawn(move||run(socket,wg,signal,running)){
+  Ok(w)=>w,Err(e)=>{if let Ok(mut g)=PORT_GATE.lock(){g.active=false;g.lease=None;}return Err(e)}
+ };
  Ok(Relay{stop,alive,worker:Some(worker)})
 }
 /// SAFETY: caller supplies two readable 32-byte key buffers; return owns a handle.
@@ -92,6 +134,25 @@ mod tests {
   for p in [packet(50000,PORT),packet(PORT,50000)]{let result=reflect(&p).unwrap();assert_eq!(result[12..16],DEVICE);assert_eq!(result[16..20],TUNNEL);assert_eq!(sum16(&result[..20]),0xffff);assert_eq!(tcp_checksum(&result),0xffff);}
   assert!(reflect(&packet(50000,443)).is_none());let mut p=packet(50000,PORT);p[16]=8;assert!(reflect(&p).is_none());p=packet(50000,PORT);p[9]=17;assert!(reflect(&p).is_none());p=packet(50000,PORT);p[6]=0x20;assert!(reflect(&p).is_none());p=packet(50000,PORT);p[36]^=1;assert!(reflect(&p).is_none());assert!(reflect(&[0x60;40]).is_none());
  }
+ #[test]fn negotiated_port_is_one_authenticated_expiring_flow(){
+  let now=Instant::now();let mut gate=PortGate{active:true,lease:None};let p=55123;let c=55555;
+  assert!(reflect_with_gate(&packet(c,p),&mut gate,now).is_none());
+  assert!(!gate.authorize(443,1,true,now));assert!(!gate.authorize(PORT,1,true,now));assert!(!gate.authorize(p,0,true,now));
+  assert!(gate.authorize(p,1,true,now));assert!(!gate.authorize(p+1,2,true,now));
+  assert!(reflect_with_gate(&packet(p,443),&mut gate,now).is_none());
+  assert!(reflect_with_gate(&packet(c,p),&mut gate,now).is_some());
+  assert!(reflect_with_gate(&packet(p,c),&mut gate,now).is_some());
+  assert!(reflect_with_gate(&packet(c+1,p),&mut gate,now).is_none());
+  assert!(reflect_with_gate(&packet(p,c+1),&mut gate,now).is_none());
+  assert!(reflect_with_gate(&packet(c,p+1),&mut gate,now).is_none());
+  assert!(!gate.authorize(p,2,false,now));assert!(gate.authorize(p,1,false,now));
+  assert!(reflect_with_gate(&packet(c,p),&mut gate,now).is_none());
+  assert!(gate.authorize(p,2,true,now));assert!(reflect_with_gate(&packet(c,p),&mut gate,now+NEGOTIATION_TIMEOUT).is_none());
+  assert!(gate.authorize(p,3,true,now+NEGOTIATION_TIMEOUT));
+  let later=now+NEGOTIATION_TIMEOUT;assert!(reflect_with_gate(&packet(c,p),&mut gate,later).is_some());
+  assert!(reflect_with_gate(&packet(c,p),&mut gate,later+ACTIVE_IDLE_TIMEOUT).is_none());
+  gate.active=false;assert!(!gate.authorize(p,4,true,later+ACTIVE_IDLE_TIMEOUT));
+ }
  #[test]fn authenticated_real_wireguard_peer_reflects_over_local_udp(){
   // Synthetic test keys only, never shipped as configuration.
   let a=StaticSecret::from([17;32]);let b=StaticSecret::from([31;32]);let ap=PublicKey::from(&a);let bp=PublicKey::from(&b);
@@ -119,6 +180,17 @@ mod tests {
    Err(e)=>assert!(matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut)),
    Ok(n)=>assert!(!matches!(client.decapsulate(Some(Ipv4Addr::LOCALHOST.into()),&incoming[..n],&mut buf),TunnResult::WriteToTunnelV4(..)|TunnResult::WriteToTunnelV6(..)))
   }
+  // The exact dynamically negotiated port is usable only with a live in-process lease.
+  let dynamic=55123;let client_port=55555;let token=91;
+  assert!(skydive_wg_tunnel_port_guard(dynamic,token,true));
+  let data=packet(client_port,dynamic);
+  if let TunnResult::WriteToNetwork(p)=client.encapsulate(&data,&mut buf){socket.send(p).unwrap();}else{panic!("dynamic traffic not encrypted")}
+  let n=socket.recv(&mut incoming).unwrap();
+  match client.decapsulate(Some(Ipv4Addr::LOCALHOST.into()),&incoming[..n],&mut buf){
+   TunnResult::WriteToTunnelV4(p,_)=>{assert_eq!(p,reflect(&data).unwrap());},_=>panic!("authorized dynamic traffic not reflected")
+  }
+  assert!(skydive_wg_tunnel_port_guard(dynamic,token,false));
+  assert!(reflect(&data).is_none());
   // A different private key must not get an authenticated response/session.
   let mut outsider=Tunn::new(StaticSecret::from([59;32]),ap,None,None,3,None);
   if let TunnResult::WriteToNetwork(p)=outsider.encapsulate(&original,&mut buf){socket.send(p).unwrap();}else{panic!("outsider handshake not initiated")}

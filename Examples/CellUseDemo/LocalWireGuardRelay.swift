@@ -17,6 +17,7 @@ import Foundation
         }
         guard let started else {throw Failure.listenerUnavailable}
         handle=started
+        skydive_wg_register_tunnel_guard()
     }
     func stop() {
         if let active=handle {skydive_wg_stop(active);handle=nil}

@@ -329,7 +329,7 @@ struct PhoneSetup: View {
         } catch {
             guard !Task.isCancelled else { return }
         }
-        if model.hasSession || model.connecting { await model.stop() }
+        if model.initialized { await model.stop() }
         guard !Task.isCancelled else { return }
         explain("Skydive couldn’t reach this iPhone. Keep Wi-Fi on, unlock your phone and check Local Network in Skydive’s settings.",settings:true)
     }

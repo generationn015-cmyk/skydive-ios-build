@@ -320,7 +320,85 @@
          Some(runtime.block_on(crate::protocol::run(
 --- a/Rust/DeviceHubFFI/src/protocol.rs
 +++ b/Rust/DeviceHubFFI/src/protocol.rs
-@@ -402,6 +402,12 @@
+@@ -219,6 +219,66 @@ async fn run_pairing(
+     emitter.phase(DhConnectionPhase::Ready, DhSessionState::Completed)
+ }
+ 
++/// Optional local-only tunnel port authorization supplied in-process by the external app.
++/// Embedded/native transports keep their original behavior when no guard is registered.
++type LocalPortGuard = extern "C" fn(u16, u64, bool) -> bool;
++static LOCAL_PORT_GUARD: std::sync::Mutex<Option<LocalPortGuard>> = std::sync::Mutex::new(None);
++static LOCAL_PORT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++
++/// Installs a C ABI callback. Called by the local WireGuard app during setup only.
++#[unsafe(no_mangle)]
++pub extern "C" fn dh_set_local_tunnel_port_guard(guard: Option<LocalPortGuard>) {
++    if let Ok(mut current) = LOCAL_PORT_GUARD.lock() { *current = guard; }
++}
++struct LocalPortLease { port: u16, token: u64, guard: LocalPortGuard }
++impl LocalPortLease {
++    fn acquire(endpoint: SocketAddr, port: u16) -> Result<Option<Self>, PublicFailure> {
++        if endpoint.ip() != IpAddr::V4(std::net::Ipv4Addr::new(10, 7, 0, 1)) || endpoint.port() != 49152 {
++            return Ok(None);
++        }
++        let failure = || PublicFailure::new("tunnel_connect_failed", "tls_psk_tunnel", false,
++            "The local authenticated tunnel port could not be reserved.");
++        let guard = *LOCAL_PORT_GUARD.lock().map_err(|_| failure())?;
++        let Some(guard) = guard else { return Ok(None); };
++        Self::acquire_with_guard(port, guard).map(Some)
++    }
++    fn acquire_with_guard(port: u16, guard: LocalPortGuard) -> Result<Self, PublicFailure> {
++        let failure = || PublicFailure::new("tunnel_connect_failed", "tls_psk_tunnel", false,
++            "The local authenticated tunnel port could not be reserved.");
++        let token = LOCAL_PORT_TOKEN.fetch_update(std::sync::atomic::Ordering::Relaxed,
++            std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| failure())?;
++        if !guard(port, token, true) { return Err(failure()); }
++        Ok(Self { port, token, guard })
++    }
++}
++impl Drop for LocalPortLease {
++    fn drop(&mut self) { let _ = (self.guard)(self.port, self.token, false); }
++}
++
++#[cfg(test)]
++mod local_port_lease_tests {
++    use super::*;
++    static STATE: std::sync::Mutex<Option<(u16, u64)>> = std::sync::Mutex::new(None);
++    extern "C" fn fixture(port: u16, token: u64, open: bool) -> bool {
++        let Ok(mut state) = STATE.lock() else { return false; };
++        if open && state.is_none() { *state = Some((port, token)); return true; }
++        if !open && *state == Some((port, token)) { *state = None; return true; }
++        false
++    }
++    #[test]
++    fn exact_lease_releases_on_scope_exit_and_denies_second_lease() {
++        let first = LocalPortLease::acquire_with_guard(55123, fixture).expect("lease");
++        assert_eq!(*STATE.lock().unwrap(), Some((55123, first.token)));
++        assert!(LocalPortLease::acquire_with_guard(55124, fixture).is_err());
++        drop(first);
++        assert_eq!(*STATE.lock().unwrap(), None);
++        let next = LocalPortLease::acquire_with_guard(55124, fixture).expect("next lease");
++        assert_ne!(next.token, 0);
++        drop(next);
++        assert_eq!(*STATE.lock().unwrap(), None);
++    }
++}
++
+ async fn run_remote(
+     operation: RemoteOperation,
+     emitter: EventEmitter,
+@@ -316,6 +376,10 @@ async fn run_remote(
+             "The target returned an invalid tunnel listener.",
+         ));
+     }
++    // Pair Verify and peer identity validation already succeeded; this port comes
++    // only from the authenticated listener response, not from scans or UI input.
++    // Keep the exact lease alive through TLS-PSK/RSD/session teardown.
++    let _local_tunnel_port_lease = LocalPortLease::acquire(operation.service.endpoint, tunnel_port)?;
+     let tunnel_endpoint = operation.service.endpoint_with_port(tunnel_port);
+     let tunnel_stream = stage(
+         CONNECT_TIMEOUT,
+@@ -402,6 +466,12 @@ async fn run_remote(
      let readiness = verify_developer_readiness(&mut adapter, &mut handshake).await?;
  
      match operation.mode {
@@ -333,7 +411,7 @@
          RemoteMode::Screenshot => {
              capture_screenshot(&readiness, &mut adapter, &mut handshake, &emitter).await?;
              stage(
-@@ -469,7 +475,7 @@
+@@ -469,7 +539,7 @@ async fn capture_screenshot(
      provider: &mut impl RsdProvider,
      handshake: &mut RsdHandshake,
      emitter: &EventEmitter,
@@ -342,7 +420,7 @@
      emitter.phase(
          DhConnectionPhase::CapturingScreenshot,
          DhSessionState::Connected,
-@@ -494,7 +500,109 @@
+@@ -494,7 +564,109 @@ async fn capture_screenshot(
              "The target returned an invalid PNG screenshot.",
          )
      })?;
@@ -453,7 +531,7 @@
  }
  
  fn nonzero_video_ssrc(identifier: uuid::Uuid) -> u32 {
-@@ -737,7 +845,7 @@
+@@ -737,7 +909,7 @@ async fn run_control_stream(
                  let trace_label = input_trace_label(&command);
                  if let Err(failure) = handle_control_command(
                          command,
@@ -462,7 +540,7 @@
                          VIDEO_SENDER_PORT,
                          &mut universal_hid,
                          keyboard_service_id,
-@@ -1127,7 +1235,7 @@
+@@ -1127,7 +1299,7 @@ fn remove_last_button(buttons: &mut Vec<HardwareButton>, button: HardwareButton)
  #[allow(clippy::too_many_arguments)]
  async fn handle_control_command(
      command: ControlCommand,
@@ -471,7 +549,7 @@
      remote_video_port: u16,
      universal_hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,
      keyboard_service_id: u64,
-@@ -1137,6 +1245,7 @@
+@@ -1137,6 +1309,7 @@ async fn handle_control_command(
  ) -> Result<(), PublicFailure> {
      match command {
          ControlCommand::VideoControlDatagram(datagram) => video_udp

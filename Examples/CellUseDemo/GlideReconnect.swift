@@ -57,7 +57,7 @@ enum GlideReconnectError: Error {
         do {
             try await waitForPhone(selected)
         } catch {
-            if !closing && (hasSession || connecting) { await stop() }
+            if !closing && initialized { await stop() }
             throw error
         }
     }
