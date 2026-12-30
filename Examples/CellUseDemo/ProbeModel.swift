@@ -266,6 +266,9 @@ final class ProbeModel {
     @ObservationIgnored private var routeDiagnostics: RouteDiagnostics?
     @ObservationIgnored private let availability = AvailabilityObserver<[DeviceSummary]>()
     @ObservationIgnored private var discoveryStoppedByUser = false
+    #if SKYDIVE_WIREGUARD_RELAY
+    @ObservationIgnored private let discoveryProgress = LocalDiscoveryProgress()
+    #endif
     @ObservationIgnored private(set) var session: DeviceSession?
     @ObservationIgnored private var nativeGeneration: SessionGeneration?
     @ObservationIgnored private var runStartedAt = ProcessInfo.processInfo.systemUptime
@@ -462,6 +465,9 @@ final class ProbeModel {
         discoveryStoppedByUser = false
         discoveryActive = true
         discoveryStarts += 1
+        #if SKYDIVE_WIREGUARD_RELAY
+        recordDiscoveryProgress(.browseStarted)
+        #endif
         discoveryEndReason = nil
         discoveryMessage = "Searching for paired devices…"
         availability.start(source: { client.availability() }, onValue: { [weak self] snapshot in
@@ -474,17 +480,50 @@ final class ProbeModel {
             guard let self else { return }
             self.discoveryActive = false
             self.discoveryEndReason = reason
+            #if SKYDIVE_WIREGUARD_RELAY
+            self.recordDiscoveryProgress(.browseEnded)
+            #endif
             self.devices = self.devices.map { device in
                 var copy = device
                 copy.reachability = .unavailable
                 return copy
             }
+            #if SKYDIVE_WIREGUARD_RELAY
+            self.recordDiscoveryProgress(.browseEnded)
+            #endif
             self.discoveryMessage = reason == .cancelled
                 ? "Discovery cancelled. Tap Retry discovery to start it again."
                 : "Discovery ended. Tap View report for transport details, or Retry discovery."
             Task { [weak self] in await self?.refreshDiagnostics() }
         })
     }
+
+    #if SKYDIVE_WIREGUARD_RELAY
+    func recordDiscoveryProgress(_ phase: LocalDiscoveryProgress.Phase) {
+        discoveryProgress.write(.init(phase:phase,timestamp:Date(),initialized:initialized,
+            active:discoveryActive,foreground:!backgrounded,starts:discoveryStarts,
+            snapshots:discoverySnapshots,paired:devices.count,
+            reachable:devices.filter { $0.reachability == .reachable }.count,
+            endReason:discoveryEndReason.flatMap { LocalDiscoveryProgress.EndReason(rawValue:$0.rawValue) },
+            verificationRoute:LocalDiscoveryProgress.VerificationRoute(rawValue:routeSnapshot.path.rawValue) ?? .unavailable,
+            verificationAttempts:routeSnapshot.verificationAttempts,
+            verificationSuccesses:routeSnapshot.verificationSuccesses))
+    }
+
+    /// Called only by the foreground, explicitly initiated connection wait.
+    func restartSilentDiscovery() async {
+        guard initialized, discoveryActive, !discoveryStoppedByUser,
+              !backgrounded, !pairing, !hasSession, !connecting, !Task.isCancelled else { return }
+        let generation = evidence.generation
+        recordDiscoveryProgress(.silentRestart)
+        await availability.stop()
+        do { try await Task.sleep(for:.milliseconds(700)) } catch { return }
+        guard evidence.generation == generation, !discoveryStoppedByUser,
+              !backgrounded, !pairing, !hasSession, !connecting, !Task.isCancelled else { return }
+        startDiscovery()
+        recordDiscoveryProgress(.restartCompleted)
+    }
+    #endif
 
     func refreshDiagnostics() async {
         await refreshRouteDiagnostics()
@@ -746,6 +785,9 @@ final class ProbeModel {
         continuedWork.finish(success: false)
         closing = true
         discoveryStoppedByUser = true
+        #if SKYDIVE_WIREGUARD_RELAY
+        recordDiscoveryProgress(.stopped)
+        #endif
         await availability.stop()
         let generation = evidence.generation
         pairingTask?.cancel()
