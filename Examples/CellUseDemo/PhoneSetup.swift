@@ -2,7 +2,9 @@ import DeviceHubMedia
 import SwiftUI
 import DeviceHubClient
 import DeviceHubCore
+#if !SKYDIVE_EXTERNAL_TUNNEL
 import NetworkExtension
+#endif
 import UIKit
 
 struct PhoneSetup: View {
@@ -144,7 +146,11 @@ struct PhoneSetup: View {
         case .welcome, .starting:
             VStack(spacing:18) {
                 item("network","Local network","Tap Allow so Skydive can find this iPhone.")
+                #if SKYDIVE_EXTERNAL_TUNNEL
+                item("shield","LocalDevVPN","Install and enable LocalDevVPN separately. Set Device IP to 10.7.0.1/32 and Tunnel IP to 10.7.1.1/32, then return here. Skydive does not configure or stop your VPN.")
+                #else
                 item("shield","VPN configuration","Tap Allow to connect Skydive to this phone. This can replace another active VPN. Your regular internet traffic stays outside Skydive.")
+                #endif
             }.card()
         case .pair, .pairing:
             if let code = model.pairingCode, stage == .pairing {
@@ -212,6 +218,7 @@ struct PhoneSetup: View {
 
     private func disconnect() {
         work?.cancel()
+        // The external edition closes only Skydive's session; LocalDevVPN is user-managed.
         model.localConnection.disconnect()
         stage = .welcome
         work = Task { await model.stop() }
@@ -226,7 +233,13 @@ struct PhoneSetup: View {
             guard !Task.isCancelled else { return }
             do { try await model.localConnection.connect(displayName:"Skydive") }
             catch {
-                if !Task.isCancelled { fail("Allow Skydive to add a VPN configuration. If another VPN is active, pause it first.") }
+                if !Task.isCancelled {
+                    #if SKYDIVE_EXTERNAL_TUNNEL
+                    fail("Enable LocalDevVPN using Device IP 10.7.0.1/32 and Tunnel IP 10.7.1.1/32, allow Local Network, then return and try again.", settings:true)
+                    #else
+                    fail("Allow Skydive to add a VPN configuration. If another VPN is active, pause it first.")
+                    #endif
+                }
                 return
             }
             guard !Task.isCancelled else { return }

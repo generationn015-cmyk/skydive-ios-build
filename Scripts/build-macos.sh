@@ -17,7 +17,12 @@ export RUSTUP_TOOLCHAIN=1.95.0
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 rustup target add --toolchain "$RUSTUP_TOOLCHAIN" aarch64-apple-ios aarch64-apple-ios-sim
 bash Scripts/build-glide-pairing.sh
-xcodegen generate --spec project.yml
+case "${SKYDIVE_TRANSPORT:-embedded}" in
+  embedded) spec=project.yml ;;
+  external) spec=project-external.yml ;;
+  *) echo 'Unknown SKYDIVE_TRANSPORT' >&2; exit 1 ;;
+esac
+xcodegen generate --spec "$spec"
 xcodebuild -resolvePackageDependencies -project CellUseDemo.xcodeproj -scheme CellUseDemo
 # This compiles the actual device target without importing any signing credentials.
 xcodebuild -project CellUseDemo.xcodeproj -scheme CellUseDemo \

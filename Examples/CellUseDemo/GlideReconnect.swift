@@ -1,7 +1,9 @@
 import Foundation
 import DeviceHubCore
 import DeviceHubMedia
+#if !SKYDIVE_EXTERNAL_TUNNEL
 import NetworkExtension
+#endif
 
 enum GlideReconnectError: Error {
     case tunnel, unavailable, choose, pairing, network, portrait, busy

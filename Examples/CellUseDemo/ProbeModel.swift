@@ -1,4 +1,6 @@
+#if !SKYDIVE_EXTERNAL_TUNNEL
 import CellUseTunnel
+#endif
 import DeviceHubClient
 import DeviceHubCore
 import DeviceHubDiagnostics
@@ -16,8 +18,12 @@ import Vision
 
 @MainActor @Observable
 final class ProbeModel {
+    #if SKYDIVE_EXTERNAL_TUNNEL
+    @ObservationIgnored let localConnection = ExternalLocalConnection()
+    #else
     @ObservationIgnored let localConnection = CellUseTunnelController(
         providerBundleIdentifier: (Bundle.main.bundleIdentifier ?? "com.example.skydive") + ".tunnel")
+    #endif
     private(set) var advertising = false
     private(set) var pairedNow = false
     private(set) var justPairedDevice: DeviceSummary?
@@ -313,7 +319,11 @@ final class ProbeModel {
     func prepare() async {
         guard !initialized else { return }
         routeMode = .localVPN
+        #if SKYDIVE_EXTERNAL_TUNNEL
+        vpnPeer = ExternalLocalConnection.deviceIP
+        #else
         vpnPeer = TunnelConfiguration.standard.deviceAddress
+        #endif
         await configureClient()
     }
 
