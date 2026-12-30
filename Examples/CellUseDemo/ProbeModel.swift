@@ -465,10 +465,10 @@ final class ProbeModel {
         discoveryStoppedByUser = false
         discoveryActive = true
         discoveryStarts += 1
+        discoveryEndReason = nil
         #if SKYDIVE_WIREGUARD_RELAY
         recordDiscoveryProgress(.browseStarted)
         #endif
-        discoveryEndReason = nil
         discoveryMessage = "Searching for paired devices…"
         availability.start(source: { client.availability() }, onValue: { [weak self] snapshot in
             guard let self else { return }
@@ -480,9 +480,6 @@ final class ProbeModel {
             guard let self else { return }
             self.discoveryActive = false
             self.discoveryEndReason = reason
-            #if SKYDIVE_WIREGUARD_RELAY
-            self.recordDiscoveryProgress(.browseEnded)
-            #endif
             self.devices = self.devices.map { device in
                 var copy = device
                 copy.reachability = .unavailable
